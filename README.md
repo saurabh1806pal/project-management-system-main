@@ -1,0 +1,253 @@
+# Internal Project Management System
+
+A real-time project management tool built with the MERN stack. Multiple users working on the same project see task changes instantly — no refresh needed.
+
+---
+
+## Architecture Overview
+
+```
+React + Vite (TypeScript)
+        │
+        │  REST (JWT)        WebSocket (Socket.IO + JWT)
+        ▼                              ▼
+   Express API  ◄────────────  Project Rooms
+        │
+        ▼
+     MongoDB
+        │
+   Redis Adapter
+   (optional, for horizontal scaling)
+```
+
+- The frontend talks to the backend over REST for all writes and initial data loads.
+- After login, the frontend opens an authenticated Socket.IO connection and joins a `project:{projectId}` room for the active project.
+- Task create / update / delete API handlers persist to MongoDB first, then emit the socket event. Clients merge the incoming event into local state — no re-fetch needed.
+- Redis is wired in via `REDIS_URL` so multiple backend instances share socket events. It is optional for local development.
+
+---
+
+## Design Decisions & Trade-offs
+
+| Decision | Reason |
+|---|---|
+| REST as source of truth for writes | Keeps validation, auth, and persistence in one place. Sockets only broadcast what already succeeded. |
+| Context-level state in `App.tsx` | The shared surface is small (auth, selected project, tasks, socket). A dedicated library adds indirection without benefit at this scale. |
+| Socket auth via the same JWT | Project membership checks are identical for HTTP and socket handlers — one token, one rule. |
+| Soft delete for tasks | Preserves the activity log. `isDeleted` filter is applied at query time. |
+| Redis adapter opt-in | Works out of the box locally; flips on automatically in production when `REDIS_URL` is set. |
+| `useWorkspace` hook | Keeps all workspace state and side-effects in one place, leaving `App.tsx` as a pure composition root. |
+| Email via Nodemailer, opt-in | `notifyUser` is the single dispatch point for all user-facing events — it sends an in-app notification and delegates to `emailService`, which is fire-and-forget. Failures are structured-logged (`EMAIL_FAILED`) and never propagate to the API caller. If `SMTP_HOST` is unset, the email layer exits immediately — no code change needed to enable it post-deploy. |
+| Transport layer isolated from email logic | Nodemailer lives only in `utils/email/transport.js`. Swapping to SES or SendGrid means replacing that one file — `emailService`, `templates`, and `notifyUser` are untouched. |
+| Typed email templates, content separate from logic | `utils/email/templates.js` owns subjects, HTML, and plain-text per event type. Adding a new email event is a single key addition there — no changes to send logic. |
+
+---
+
+## Functional Requirements
+
+### Core Features
+- Register and log in with JWT authentication.
+- Create projects; only members can see a project.
+- Project creators and admins can add members by email.
+- Members can create, view, update, and move tasks between **Todo**, **In Progress**, and **Done**.
+- All users viewing the same project receive task events in real time.
+- Activity log records every task change; notifications are created on member addition and task assignment.
+- Assigned user receives an email notification when a task is created or re-assigned to them.
+
+### Roles & Permissions
+- `member` — access and manage tasks in projects they belong to.
+- `admin` — add members to any project, delete any task.
+- Project creator — add members to their own project.
+
+### Assumptions
+- Teams are internal; project membership is the primary auth boundary.
+- A task may only be assigned to a current project member.
+- Redis is optional locally but required for multi-instance production deployments.
+
+### Out of Scope
+- File attachments, mentions, sprint planning, billing.
+- Email delivery for events other than task assignment (member-added emails, status-change emails, etc.).
+- Full drag-and-drop (status changes use controlled selects; column drag-to-drop is supported).
+
+---
+
+## Database Schema
+
+**users** — `name`, `email`, `passwordHash`, `role`
+
+**projects** — `title`, `description`, `createdBy` → User, `members` → [User]
+
+**tasks** — `title`, `description`, `status`, `project` → Project, `assignedTo` → User, `createdBy` → User, `isDeleted`, `deletedAt`
+
+**activities** — `project` → Project, `user` → User, `action`, `metadata`
+
+**notifications** — `user` → User, `message`, `type`, `isRead`
+
+---
+
+## API List
+
+| Method | Endpoint | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/auth/register` | Public | Create a user account |
+| POST | `/api/auth/login` | Public | Return JWT + user profile |
+| GET | `/api/projects` | JWT | List projects for the logged-in user |
+| POST | `/api/projects` | JWT | Create a project; creator added as first member |
+| POST | `/api/projects/:projectId/members` | JWT, creator/admin | Add a member by email |
+| GET | `/api/tasks?projectId=:id` | JWT, member | List tasks for a project |
+| POST | `/api/tasks` | JWT, member | Create a task |
+| PATCH | `/api/tasks/:id` | JWT, member | Update title, description, assignee, or status |
+| DELETE | `/api/tasks/:id` | JWT, creator/admin | Soft-delete a task |
+| GET | `/api/activity/:projectId` | JWT, member | List project activity |
+| GET | `/api/notifications` | JWT | List notifications for the current user |
+| GET | `/health` | Public | Health check |
+
+---
+
+## Socket Events
+
+| Direction | Event | Payload | Description |
+|---|---|---|---|
+| Client → Server | `project:join` | `projectId` | Join a project room (membership verified server-side) |
+| Client → Server | `project:leave` | `projectId` | Leave a project room |
+| Server → Client | `task:created` | `Task` | Broadcast after a task is persisted |
+| Server → Client | `task:updated` | `Task` | Broadcast after a task update is persisted |
+| Server → Client | `task:deleted` | `{ id, project }` | Broadcast after a task is soft-deleted |
+
+Socket authentication: the JWT is passed in `socket.handshake.auth.token` at connection time. The middleware verifies it before any event is processed.
+
+---
+
+## Backend Folder Structure
+
+```
+backend/src/
+├── config/          # DB and Redis connection
+├── controllers/     # Request handlers (thin — delegate to services)
+├── services/        # Business logic (auth, projects, tasks)
+├── routes/          # Express routers
+├── models/          # Mongoose schemas
+├── sockets/         # Socket.IO init + room/event logic
+├── middlewares/     # auth, error, project-member, task-member, validation
+├── validations/     # express-validator rule sets
+├── utils/           # ApiError, asyncHandler, logActivity, createNotification, notifyUser
+│   └── email/       # transport, templates, emailService
+├── app.js           # Express app setup
+└── server.js        # HTTP server + DB + socket init
+```
+
+---
+
+## Local Setup
+
+**Backend**
+
+```bash
+cd backend
+cp .env.example .env   # fill in values below
+npm install
+npm run dev
+```
+
+Required `.env` variables:
+
+```
+PORT=5001
+MONGO_URI=mongodb://127.0.0.1:27017/internal-pms
+JWT_SECRET=replace-me
+CLIENT_URL=http://localhost:5173
+REDIS_URL=                         # leave blank to skip Redis locally
+
+# Email — leave blank to disable task-assignment emails
+SMTP_HOST=
+SMTP_PORT=587
+SMTP_USER=
+SMTP_PASS=
+```
+
+**Frontend**
+
+```bash
+cd frontend
+cp .env.example .env
+npm install
+npm run dev
+```
+
+Required `.env` variables:
+
+```
+VITE_API_URL=http://localhost:5001
+VITE_SOCKET_URL=http://localhost:5001
+```
+
+---
+
+## Deployment Steps
+
+### Backend (Render)
+
+1. Push code to GitHub.
+2. Create a new **Web Service** on [Render](https://render.com), connect the repo, set root directory to `backend`.
+3. Set build command `npm ci` and start command `node src/server.js`.
+4. Add environment variables in the Render dashboard:
+
+```
+MONGO_URI=<your Atlas URI>
+JWT_SECRET=<secret>
+CLIENT_URL=https://<your-vercel-app>.vercel.app
+REDIS_URL=<your Redis Cloud URL>
+SMTP_HOST=smtp.gmail.com          # or any SMTP provider
+SMTP_PORT=587
+SMTP_USER=<your email address>
+SMTP_PASS=<app password / SMTP credential>
+```
+
+5. Copy the **Deploy Hook URL** from Render → Settings → Deploy Hook. Add it as `RENDER_DEPLOY_HOOK_URL` in GitHub repository secrets.
+
+### Frontend (Vercel)
+
+1. Import the GitHub repo in [Vercel](https://vercel.com), set root directory to `frontend`.
+2. Vercel auto-detects Vite — no build command changes needed.
+3. Add environment variables in the Vercel dashboard:
+
+```
+VITE_API_URL=https://<your-render-service>.onrender.com
+VITE_SOCKET_URL=https://<your-render-service>.onrender.com
+```
+
+4. Go to Vercel → Settings → Git → Deploy Hooks, create a hook, and add it as `VERCEL_DEPLOY_HOOK_URL` in GitHub repository secrets.
+
+### Redis (Redis Cloud — free tier)
+
+1. Sign up at [redis.io/try-free](https://redis.io/try-free) — no credit card needed.
+2. Create a free database, copy the `redis://...` connection string.
+3. Set it as `REDIS_URL` in Render environment variables.
+
+With `REDIS_URL` set, the Socket.IO Redis adapter activates automatically — no code changes needed.
+
+### CI/CD (GitHub Actions — `.github/workflows/ci.yml`)
+
+The pipeline runs on every push and PR to `main`:
+
+1. **Frontend lint** — `eslint .`
+2. **Frontend build** — `tsc -b && vite build` (catches type errors)
+3. **Backend install check** — `npm ci` (validates the dependency tree)
+4. **Deploy** — on merge to `main`, hits the Render deploy hook (backend) and Vercel deploy hook (frontend) via `curl`.
+
+Branching strategy: feature branches → PR → `main`. Direct pushes to `main` are blocked. The CI gate must pass before merge.
+
+---
+
+## URLs
+
+- Frontend: _add deployed URL here_
+- Backend: _add deployed URL here_
+- Planning & Design doc: [`docs/FRD.md`](docs/FRD.md)
+- Loom video: _add video URL here_
+
+---
+
+## AI Usage Declaration
+
+AI tooling was used during development for code generation, refactoring suggestions, and documentation drafting. Every generated piece of code has been read, understood, and verified against the application requirements. Any code that could not be explained line-by-line was rewritten manually.
